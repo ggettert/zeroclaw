@@ -75,7 +75,7 @@ jobs:
           [[ "$origin" == https://github.com/ggettert/zeroclaw || "$origin" == https://github.com/ggettert/zeroclaw.git ]] || exit 2
           [[ "$(git -C source rev-parse HEAD)" == "${TARGET_SHA,,}" ]] || exit 2
           # Fixed baseline only; no arbitrary remote/ref and no branch-wide fetch.
-          git -C source fetch --no-tags --depth=1 origin 03b29bcc68eadf8bd03905b93d6867d3af9d7b87
+          git -C source fetch --no-tags --depth=1 origin f87236dfb5e3ecddf78b1ff196a04e4885716185
           printf 'tooling=%s\ntarget=%s\nstage=%s\n' "$(git -C tooling rev-parse HEAD)" "$(git -C source rev-parse HEAD)" "$STAGE" | tee "$RUNNER_TEMP/12109-logs/identity.log"
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         if: inputs.stage != 'frontend'
