@@ -1,0 +1,134 @@
+name: 12508 embedding-prefix + MariaDB prompt validation
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: One lane at a time (start with lint)
+        type: choice
+        default: lint
+        options: [lint, memory, kernel, live]
+permissions:
+  contents: read
+concurrency:
+  group: fork-12508-embedding-prefix-20261228
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.repository == 'ggettert/zeroclaw' && github.ref == 'refs/heads/validation/12508-embedding-prefix-20261228'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    services:
+      postgres:
+        image: postgres@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73 # 17.11-alpine3.24, same as upstream CI
+        env:
+          POSTGRES_USER: zeroclaw_test
+          POSTGRES_PASSWORD: zeroclaw_test
+          POSTGRES_DB: zeroclaw_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U zeroclaw_test -d zeroclaw_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      mariadb:
+        image: mariadb@sha256:73c35e8483b56390cc98f8d6d9840244bd03c929aea7109490641b9389a18088 # 11.8, same as upstream CI
+        env:
+          MARIADB_USER: zeroclaw_test
+          MARIADB_PASSWORD: zeroclaw_test
+          MARIADB_DATABASE: zeroclaw_test
+          MARIADB_ROOT_PASSWORD: zeroclaw_root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      qdrant:
+        image: qdrant/qdrant@sha256:0fb8897412abc81d1c0430a899b9a81eb8328aa634e7242d1bc804c1fe8fe863 # v1.15.5
+        ports:
+          - 6333:6333
+    env:
+      STAGE: ${{ inputs.stage }}
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      SOURCE_SHA: f36d2dba47d7ae584e389391762df78df07bd0f7
+      QDRANT_FIX_SHA: ad23c7bb95e17742b6264754937458f78818dc30
+      MERGE_SHA: b23bb0241b2d9b1ddc7b87a347b5b77d13da931d
+      PR_HEAD_SHA: 8ea2c4f2f951fc143b96a7007330cdfa28441cbf
+      MASTER_SHA: 6c6bc65d80f51eeb5904c0ce7960768d73d7013a
+    steps:
+      - name: Checkout exact fix commit (not this harness commit)
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: f36d2dba47d7ae584e389391762df78df07bd0f7
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^1)" = "$QDRANT_FIX_SHA"
+          test "$(git rev-parse HEAD^1^1)" = "$MERGE_SHA"
+          test "$(git rev-parse HEAD^1^1^1)" = "$PR_HEAD_SHA"
+          test "$(git rev-parse HEAD^1^1^2)" = "$MASTER_SHA"
+          test -z "$(git status --porcelain)"
+          printf 'stage=%s source=%s harness=%s\n' "$STAGE" "$SOURCE_SHA" "$GITHUB_SHA"
+      - name: Rust 1.98
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: 1.98.0
+          components: rustfmt, clippy
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libudev-dev libasound2-dev pkg-config
+          mkdir -p web/dist && touch web/dist/.gitkeep
+          rustc --version
+          df -h .
+      - name: Lane lint (fmt + clippy on the touched crates, postgres + mariadb backends)
+        if: inputs.stage == 'lint'
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --locked -p zeroclaw-memory -p zeroclaw-api -p zeroclaw-kernel -p zeroclaw-tools --all-targets --features zeroclaw-memory/memory-postgres,zeroclaw-memory/memory-mariadb -- -D warnings
+      - name: Lane memory (zeroclaw-memory unit tests + PostgreSQL and MariaDB acceptance)
+        if: inputs.stage == 'memory'
+        env:
+          ZEROCLAW_TEST_POSTGRES_URL: postgres://zeroclaw_test:zeroclaw_test@127.0.0.1:5432/zeroclaw_test
+          ZEROCLAW_TEST_MARIADB_URL: mysql://root:zeroclaw_root@127.0.0.1:3306/zeroclaw_test
+        run: |
+          set -euo pipefail
+          cargo test --locked -p zeroclaw-memory --features memory-postgres,memory-mariadb 2>&1 | tee /tmp/memory.log
+          for t in archive_and_prompt_recall_embed_the_query_with_its_prefix autosave_whitespace_set_matches_rust_trim autosave_key_pattern_matches_rust_predicate; do
+            grep -q "$t ... ok" /tmp/memory.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+          cargo test --locked -p zeroclaw-memory --features memory-postgres,memory-mariadb -- --ignored --test-threads=1 2>&1 | tee /tmp/ignored.log
+          for t in postgres_prompt_key_filter_matches_rust_predicate mariadb_prompt_key_filter_matches_rust_predicate mariadb_prompt_recall_excludes_autosaves_before_limit mariadb_backend_round_trip_uses_isolated_database; do
+            grep -q "$t ... ok" /tmp/ignored.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+      - name: Lane kernel (memory injection, memory wrappers, recall_mode_override, component recall)
+        if: inputs.stage == 'kernel'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p zeroclaw-api --lib
+          cargo test --locked -p zeroclaw-kernel --lib -- agent:: tools::
+          cargo test --locked -p zeroclaw-tools --test recall_mode_override
+          cargo test --locked -p zeroclaw --test component -- interactive_memory_recall_limit agent_memory_auto_recall
+      - name: Lane live (PostgreSQL + Qdrant prompt recall vs autosaves)
+        if: inputs.stage == 'live'
+        env:
+          ZEROCLAW_TEST_POSTGRES_URL: postgres://zeroclaw_test:zeroclaw_test@127.0.0.1:5432/zeroclaw_test
+          ZEROCLAW_TEST_QDRANT_URL: http://127.0.0.1:6333
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:6333/readyz && break; sleep 2; done
+          cargo test --locked -p zeroclaw --features memory-postgres --test live -- autosaves_do_not_crowd_out_prompt_facts --ignored --test-threads=1 --nocapture | tee /tmp/live.log
+          grep -q 'test result: ok. 2 passed' /tmp/live.log
+      - name: Disk after lane
+        if: always()
+        run: df -h .
